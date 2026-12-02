@@ -97,11 +97,13 @@ to any repo's `.git/config`, and passed to git only per command via environment.
    - its **URL**: blank or `https://github.com` for github.com (stored as the API
      base `https://api.github.com`), or `https://<host>` / `https://<host>/api/v3`
      for GitHub Enterprise Server,
-   - a **read-only token** — it only reads the repo and fetches it with git: a
+   - a **read-only token** — builds only read the repo and fetch it with git: a
      fine-grained token with Contents: read + Metadata: read on the repos you
      build, or a classic token with the `repo` scope for private repos (a token
      is needed for public repos too: it identifies the plugin and lifts the
-     anonymous API rate limit),
+     anonymous API rate limit). To let the viewer open PRs with recorded tests
+     (`POST /repos/<owner>/<repo>/tests`), give it Contents: read and write +
+     Pull requests: read and write instead,
    - the **viewer URL** (prefilled with the address the browser is using) — the
      plugin uploads to it.
    The plugin checks the token against the code host (who it belongs to) before
@@ -142,6 +144,7 @@ except `GET /health` needs the pairing token when `PLUGIN_TOKEN` is set.
 | `GET /repos/<owner>/<repo>[?branch=]` | check a repo (and branch) |
 | `GET /repos/<owner>/<repo>/branches` | the repo's branches |
 | `GET /repos/<owner>/<repo>/cases?ref=` | test cases on a ref, the build scripts present, and each case's `DEVICE` lines (`devices`, see below) |
+| `POST /repos/<owner>/<repo>/tests` | capability `write_tests`: open a PR adding a recorded test file (see below; needs a token that can write) |
 | `POST /builds` | queue a build; `GET /builds/<ref>` its status |
 | `GET /builds/<ref>/log?offset=` | the build log from `offset` |
 | `POST /builds/<ref>/cancel` | stop a queued or running build |
@@ -180,6 +183,58 @@ needed. If any file can't be read, `devices` is left out of the answer, which
 the contract reads as "unknown" (the cases list still comes back).
 `POST /builds` does not read these files.
 
+### Recorded tests: `POST /repos/<owner>/<repo>/tests`
+
+Optional capability `write_tests` (listed in `/health` `capabilities`;
+contract_version stays 1). The viewer's Devices page records a test and sends
+it here; the plugin opens a pull request that adds it. Same pairing token as
+every other route.
+
+```json
+{"base": "master",
+ "case": "onboarding",
+ "new_case": false,
+ "file": "login_recorded.txt",
+ "content": "AI: CLICK Login button\nWAIT: 2.5\nAI: INPUT Email field \"a@b.c\"\n",
+ "instruction": "MODE: everytime\n",
+ "title": "Add recorded test onboarding/login_recorded.txt",
+ "body": "Recorded on the MonkeyTester Devices page (device <name>, AI plugin <NAME>)."}
+```
+
+The plugin checks every field itself (`400 bad_request` otherwise):
+
+- `case` matches `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`; `file` matches
+  `^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\.txt$` and is not `INSTRUCTION.txt`. The file
+  written is `mt-tests/<case>/<file>`.
+- `content`: non-empty UTF-8 text, at most 256 KiB.
+- `new_case: false`: `mt-tests/<case>/INSTRUCTION.txt` must exist on `base`, else
+  `404 unknown_case`. `new_case: true`: the folder must not exist, else
+  `409 case_exists`; `instruction` (required, non-empty) is written as
+  `mt-tests/<case>/INSTRUCTION.txt` in the same commit.
+- A file that already exists on `base` is never overwritten: `409 file_exists`.
+- Unknown `base`: `404 unknown_branch`. A token that can't write:
+  `403 forbidden` with GitHub's message. No code host token saved:
+  `409 not_configured`. `title` is one line (blank means
+  `Add recorded test <case>/<file>`); `body` is optional.
+
+On success the plugin creates the branch
+`mt-record/<case>-<file stem>-<yyyymmddHHMMSS>` (UTC) from `base` with ONE commit
+(message = `title`) holding the file(s), made through the git data API (trees,
+commits, refs, no local clone), and opens a pull request into `base`:
+
+```json
+{"ok": true, "branch": "mt-record/onboarding-login_recorded-20261202130405",
+ "pr_url": "https://github.com/o/r/pull/12", "pr_number": 12}
+```
+
+Errors use the usual `{"error": "...", "code": "..."}` body. If opening the pull
+request fails, the plugin deletes the branch it just created.
+
+This is the only route that writes to GitHub. It needs a token with
+**Contents: read and write + Pull requests: read and write** (fine-grained) or the
+`repo` scope (classic); with a read-only token builds keep working and this route
+answers `403 forbidden`.
+
 `/docs` reads `README.md` next to `build_plugin.py` at request time. The
 launchd/systemd units run from the checkout and the Nix flake copies every
 git-tracked file, so README.md is present in all three; an install without it
@@ -195,8 +250,10 @@ secret or configuration.
 
 The plugin **runs the scripts of the branch it builds** — run it as a dedicated,
 never-root user, and only add trusted repos as projects: a repo's build script
-runs with that user's environment, keychain and SDKs. The forge token is read-only
-and stays out of every log and git config. Builds are one-at-a-time; use
+runs with that user's environment, keychain and SDKs. The forge token stays out
+of every log and git config; builds only need it read-only (only
+`POST /repos/<owner>/<repo>/tests` writes: a new `mt-record/...` branch and a PR,
+never an existing branch). Builds are one-at-a-time; use
 `POST /builds/<ref>/cancel` to stop a queued or running build (the script's whole
 process group is terminated), and `GET /builds/<ref>/log` to watch what it is
 doing.

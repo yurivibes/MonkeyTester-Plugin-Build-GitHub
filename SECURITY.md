@@ -35,6 +35,7 @@ port, bind and auth, and the hardening tiers) lives in the MonkeyTester repo's
 | Build environment | The plugin's own secrets (`PLUGIN_TOKEN` and any `GIT_CONFIG_*` it was started with) are removed from the environment of git, the build scripts and `submit.py`. |
 | Paths | Checkouts, build output and logs are resolved with `realpath` and must stay under their root (`commonpath`); `..`, absolute parts, NUL and symlinks out are refused. Build refs must match `br_<16 hex>`. |
 | HTTP | Bodies over 1 MiB → 413 (checked from `Content-Length` before reading), chunked bodies → 411, bad JSON / bad `Content-Length` → 400, 60 s socket timeout per request. Unexpected errors answer `{"error": "internal error: <Type>"}` — the traceback goes to the plugin's log only. |
+| Recorded tests (`POST /repos/<o>/<r>/tests`) | The only write to GitHub, and only when the token may write. Case and file names are allowlist regexes (no `/`, no `..`, no leading `.`/`-`, `INSTRUCTION.txt` refused); content ≤ 256 KiB UTF-8. It only adds files on a NEW `mt-record/<case>-<stem>-<timestamp>` branch and opens a PR: an existing file is refused (`409 file_exists`), no existing branch is ever moved, and nothing is merged. |
 | Outbound URLs | `urlopen` only ever opens `http://` / `https://` URLs (code host API, viewer `/health`, viewer `submit.py`). |
 
 ## Token setup
