@@ -1409,7 +1409,6 @@ class WriteTestsTests(PluginCase):
         self.assert_error(status, body, 404, "not_found")
 
     def test_bad_requests_are_400_and_never_reach_the_forge(self):
-        big = "x" * (build_plugin.MAX_TEST_CONTENT + 1)
         bad = [
             {"case": ""}, {"case": "-lead"}, {"case": "a/b"}, {"case": ".."}, {"case": "a.b"},
             {"case": "x" * 65}, {"case": 5},
@@ -1418,7 +1417,7 @@ class WriteTestsTests(PluginCase):
             {"file": "x" * 101 + ".txt"}, {"file": None},
             {"base": "a..b"}, {"base": ""}, {"base": None},
             {"new_case": "yes"},
-            {"content": ""}, {"content": "  \n"}, {"content": big}, {"content": ["x"]},
+            {"content": ""}, {"content": "  \n"}, {"content": ["x"]},
             {"content": "bad \ud800 surrogate"},
             {"new_case": True, "case": "fresh", "instruction": ""},
             {"new_case": True, "case": "fresh", "instruction": None},
@@ -1431,6 +1430,12 @@ class WriteTestsTests(PluginCase):
         self.assert_error(status, body, 400, "bad_request")
         status, body = self.call("POST", "/repos/../x/tests", self.payload())
         self.assertIn(status, (400, 404))
+        self.assertEqual(self.forge_writes(), [])
+
+    def test_content_over_the_limit_is_413(self):
+        # Same code as MonkeyTester-Plugin-Build-Local, so the viewer shows one error.
+        status, body = self.post(content="x" * (build_plugin.MAX_TEST_CONTENT + 1))
+        self.assert_error(status, body, 413, "too_large")
         self.assertEqual(self.forge_writes(), [])
 
     def test_content_at_the_limit_is_accepted(self):

@@ -446,7 +446,7 @@ def _utf8_text(data, field, required, limit):
     if required and not value.strip():
         raise PluginError(f"{field} must not be empty")
     if size > limit:
-        raise PluginError(f"{field} is too large (max {limit} bytes)")
+        raise PluginError(f"{field} is too large (max {limit} bytes)", "too_large")
     return value
 
 
