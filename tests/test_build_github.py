@@ -3,6 +3,7 @@ the fake GitHub and a fake MonkeyTester viewer. No real forge is
 contacted; no network beyond 127.0.0.1 and file:// fixture repos.
 """
 import base64
+import calendar
 import io
 import json
 import os
@@ -285,7 +286,7 @@ class PlatformGuardTests(PluginCase):
         self.assertEqual(body["plugin"], {"name": "build-github", "version": build_plugin.PLUGIN_VERSION})
         self.assertEqual(body["platforms"], ["android"])
         self.assertEqual(body["recipes"], dict(RECIPES))
-        self.assertEqual(body["capabilities"], ["logs", "cancel"])
+        self.assertEqual(body["capabilities"], ["logs", "cancel", "write_tests"])
         self.assertEqual(body["queue"], {"running": None, "waiting": 0})
         self.assertIsNone(body["error"])
 
@@ -347,7 +348,8 @@ class HealthAuthTests(PluginCase):
                              ("GET", f"/repos/{REPO}"), ("GET", f"/repos/{REPO}/branches"),
                              ("GET", f"/repos/{REPO}/cases?ref=master"), ("POST", "/builds"),
                              ("GET", "/builds/br_0123456789abcdef"), ("GET", "/builds/br_0123456789abcdef/log"),
-                             ("POST", "/builds/br_0123456789abcdef/cancel"), ("GET", "/docs")):
+                             ("POST", "/builds/br_0123456789abcdef/cancel"), ("GET", "/docs"),
+                             ("POST", f"/repos/{REPO}/tests")):
             for headers in ({"X-Plugin-Token": ""}, {"X-Plugin-Token": "wrong"},
                             {"X-Plugin-Token": "", "Authorization": "Bearer wrong"}):
                 status, body = self.call(method, path, {} if method == "POST" else None, headers=headers)
@@ -1275,6 +1277,199 @@ class PathAndGitUnitTests(unittest.TestCase):
     def test_no_shell_true_anywhere(self):
         for f in ("build_plugin.py", "runner.py", "sources/github.py"):
             self.assertNotIn("shell=True", (ROOT / f).read_text(), f)
+
+
+REC_REPO = "ci-bot/Rec-App"
+REC_FILES = {
+    "README.md": "app",
+    "mt-tests/onboarding/INSTRUCTION.txt": "MODE: everytime\nfollow the onboarding flow\n",
+    "mt-tests/onboarding/login.txt": "AI: CLICK Login button\n",
+    "mt-tests/loose/notes.txt": "a folder without INSTRUCTION.txt",
+}
+REC_CONTENT = 'AI: CLICK Login button\nWAIT: 2.5\nAI: INPUT Email field "a@b.c"\n'
+
+
+class WriteTestsUnitTests(unittest.TestCase):
+    def test_branch_name_shape(self):
+        when = calendar.timegm((2026, 12, 2, 13, 4, 5, 0, 0, 0))   # UTC
+        self.assertEqual(build_plugin.record_branch_name("onboarding", "login_recorded.txt", when),
+                         "mt-record/onboarding-login_recorded-20261202130405")
+
+    def test_branch_name_is_a_valid_ref_for_any_allowed_file(self):
+        for file in ("a.txt", "a..txt", "a...b.txt", "x.lock.txt", "v1.2-final_.txt"):
+            self.assertTrue(build_plugin.TEST_FILE_RE.match(file), file)
+            name = build_plugin.record_branch_name("c-1", file)
+            self.assertTrue(build_plugin.BRANCH_RE.match(name), name)
+            self.assertNotIn("..", name)
+
+
+class WriteTestsTests(PluginCase):
+    """POST /repos/<o>/<r>/tests (capability write_tests) against the fake GitHub."""
+
+    pairing_token = PAIR
+
+    def setUp(self):
+        super().setUp()
+        self.gh.add_repo(REC_REPO, default="master", branches={"master": dict(REC_FILES)})
+        self.start_plugin()
+        status, body = self.configure()
+        self.assertEqual(status, 200, body)
+
+    def payload(self, **over):
+        body = {"base": "master", "case": "onboarding", "new_case": False, "file": "login_recorded.txt",
+                "content": REC_CONTENT, "instruction": "MODE: everytime\n",
+                "title": "Add recorded test onboarding/login_recorded.txt",
+                "body": "Recorded on the MonkeyTester Devices page (device Pixel, AI plugin AI)."}
+        body.update(over)
+        return body
+
+    def post(self, repo=REC_REPO, headers=None, **over):
+        return self.call("POST", f"/repos/{repo}/tests", self.payload(**over), headers=headers)
+
+    def forge_writes(self):
+        return [w for w in self.gh.writes if w[0] in ("POST", "DELETE")]
+
+    def assert_error(self, status, body, want_status, code):
+        self.assertEqual((status, body.get("code")), (want_status, code), body)
+        self.assertIsInstance(body.get("error"), str)
+        self.assertTrue(body["error"])
+
+    def test_health_advertises_write_tests(self):
+        status, body = self.call("GET", "/health")
+        self.assertIn("write_tests", body["capabilities"])
+        status, body = self.call("GET", "/health", headers={"X-Plugin-Token": ""})
+        self.assertIn("write_tests", body["capabilities"])
+
+    def test_existing_case_opens_one_commit_pr(self):
+        status, body = self.post()
+        self.assertEqual(status, 200, body)
+        self.assertEqual(set(body), {"ok", "branch", "pr_url", "pr_number"})
+        self.assertTrue(body["ok"])
+        self.assertRegex(body["branch"], r"^mt-record/onboarding-login_recorded-\d{14}$")
+        self.assertEqual(body["pr_number"], 1)
+        self.assertEqual(body["pr_url"], f"https://github.com/{REC_REPO}/pull/1")
+        self.assertEqual(len(self.gh.commits), 1)
+        commit = next(iter(self.gh.commits.values()))
+        self.assertEqual(commit["message"], "Add recorded test onboarding/login_recorded.txt")
+        self.assertEqual(commit["parents"], [fake_github.sha("master")])
+        files = self.gh.repos[REC_REPO]["branches"][body["branch"]]
+        self.assertEqual(files["mt-tests/onboarding/login_recorded.txt"], REC_CONTENT)
+        self.assertEqual(files["mt-tests/onboarding/INSTRUCTION.txt"], REC_FILES["mt-tests/onboarding/INSTRUCTION.txt"])
+        self.assertEqual(set(files) - set(REC_FILES), {"mt-tests/onboarding/login_recorded.txt"})
+        tree_post = [w for w in self.gh.writes if w[1].endswith("/git/trees")]
+        self.assertEqual(len(tree_post), 1)
+        self.assertEqual([e["path"] for e in tree_post[0][2]["tree"]], ["mt-tests/onboarding/login_recorded.txt"])
+        self.assertEqual(tree_post[0][2]["base_tree"], fake_github.sha("tree:master"))
+        self.assertEqual(self.gh.pulls[0]["head"], body["branch"])
+        self.assertEqual(self.gh.pulls[0]["base"], "master")
+        self.assertEqual(self.gh.pulls[0]["title"], "Add recorded test onboarding/login_recorded.txt")
+        self.assertIn("Devices page", self.gh.pulls[0]["body"])
+        self.assertNotIn(GOOD, json.dumps(body))
+
+    def test_new_case_writes_instruction_in_the_same_commit(self):
+        status, body = self.post(case="checkout", new_case=True, file="pay.txt",
+                                 instruction="MODE: everytime\n", title="")
+        self.assertEqual(status, 200, body)
+        self.assertRegex(body["branch"], r"^mt-record/checkout-pay-\d{14}$")
+        self.assertEqual(len(self.gh.commits), 1)
+        commit = next(iter(self.gh.commits.values()))
+        self.assertEqual(commit["message"], "Add recorded test checkout/pay.txt")   # blank title -> default
+        files = self.gh.repos[REC_REPO]["branches"][body["branch"]]
+        self.assertEqual(files["mt-tests/checkout/INSTRUCTION.txt"], "MODE: everytime\n")
+        self.assertEqual(files["mt-tests/checkout/pay.txt"], REC_CONTENT)
+        # The new case is listed on the new branch.
+        status, cases = self.call("GET", f"/repos/{REC_REPO}/cases?ref={urllib.parse.quote(body['branch'], safe='')}")
+        self.assertEqual(status, 200, cases)
+        self.assertIn("checkout", cases["cases"])
+
+    def test_file_exists_is_409_and_writes_nothing(self):
+        status, body = self.post(file="login.txt")
+        self.assert_error(status, body, 409, "file_exists")
+        self.assertEqual(self.forge_writes(), [])
+
+    def test_case_exists_is_409(self):
+        for case in ("onboarding", "loose"):   # with and without INSTRUCTION.txt
+            status, body = self.post(case=case, new_case=True)
+            self.assert_error(status, body, 409, "case_exists")
+        self.assertEqual(self.forge_writes(), [])
+
+    def test_unknown_case_is_404(self):
+        for case in ("nope", "loose"):         # missing folder; folder without INSTRUCTION.txt
+            status, body = self.post(case=case)
+            self.assert_error(status, body, 404, "unknown_case")
+        self.assertEqual(self.forge_writes(), [])
+
+    def test_unknown_base_is_404(self):
+        status, body = self.post(base="develop")
+        self.assert_error(status, body, 404, "unknown_branch")
+        self.assertEqual(self.forge_writes(), [])
+
+    def test_unknown_repo_is_404(self):
+        status, body = self.post(repo="ci-bot/Nope")
+        self.assert_error(status, body, 404, "not_found")
+
+    def test_bad_requests_are_400_and_never_reach_the_forge(self):
+        bad = [
+            {"case": ""}, {"case": "-lead"}, {"case": "a/b"}, {"case": ".."}, {"case": "a.b"},
+            {"case": "x" * 65}, {"case": 5},
+            {"file": "login"}, {"file": "login.md"}, {"file": ".hidden.txt"}, {"file": "../x.txt"},
+            {"file": "a/b.txt"}, {"file": "INSTRUCTION.txt"}, {"file": "instruction.txt"},
+            {"file": "x" * 101 + ".txt"}, {"file": None},
+            {"base": "a..b"}, {"base": ""}, {"base": None},
+            {"new_case": "yes"},
+            {"content": ""}, {"content": "  \n"}, {"content": ["x"]},
+            {"content": "bad \ud800 surrogate"},
+            {"new_case": True, "case": "fresh", "instruction": ""},
+            {"new_case": True, "case": "fresh", "instruction": None},
+            {"title": "two\nlines"}, {"title": 3},
+        ]
+        for over in bad:
+            status, body = self.post(**over)
+            self.assert_error(status, body, 400, "bad_request")
+        status, body = self.call("POST", f"/repos/{REC_REPO}/tests", ["not", "an", "object"])
+        self.assert_error(status, body, 400, "bad_request")
+        status, body = self.call("POST", "/repos/../x/tests", self.payload())
+        self.assertIn(status, (400, 404))
+        self.assertEqual(self.forge_writes(), [])
+
+    def test_content_over_the_limit_is_413(self):
+        # Same code as MonkeyTester-Plugin-Build-Local, so the viewer shows one error.
+        status, body = self.post(content="x" * (build_plugin.MAX_TEST_CONTENT + 1))
+        self.assert_error(status, body, 413, "too_large")
+        self.assertEqual(self.forge_writes(), [])
+
+    def test_content_at_the_limit_is_accepted(self):
+        content = "é" * (build_plugin.MAX_TEST_CONTENT // 2)   # 2 bytes each in UTF-8
+        status, body = self.post(content=content)
+        self.assertEqual(status, 200, body)
+
+    def test_pairing_token_missing_is_401(self):
+        for headers in ({"X-Plugin-Token": ""}, {"X-Plugin-Token": "wrong"}):
+            status, body = self.post(headers=headers)
+            self.assert_error(status, body, 401, "unauthorized")
+        self.assertEqual(self.gh.writes, [])
+
+    def test_forge_token_not_configured_is_409(self):
+        self.assertEqual(self.call("POST", "/config", {"token": None})[0], 200)
+        status, body = self.post()
+        self.assert_error(status, body, 409, "not_configured")
+
+    def test_read_only_token_is_403_forbidden(self):
+        reader = next(t for t, u in self.gh.tokens.items() if u == "reader")
+        self.assertEqual(self.configure(token=reader)[0], 200)
+        status, body = self.post()
+        self.assert_error(status, body, 403, "forbidden")
+        self.assertIn("Resource not accessible", body["error"])
+        self.assertEqual(body.get("forge_status"), 403)
+        self.assertEqual(list(self.gh.repos[REC_REPO]["branches"]), ["master"])
+        self.assertNotIn(reader, json.dumps(body))
+
+    def test_failed_pr_removes_the_branch(self):
+        self.gh.fail_pulls = 422
+        status, body = self.post()
+        self.assert_error(status, body, 400, "forge_refused")
+        self.assertEqual(list(self.gh.repos[REC_REPO]["branches"]), ["master"])
+        self.assertTrue(any(w[0] == "DELETE" and "/git/refs/heads/mt-record/" in w[1] for w in self.gh.writes))
 
 
 class BuildHardeningTests(FixtureCase):

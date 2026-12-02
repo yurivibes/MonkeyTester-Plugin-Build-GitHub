@@ -1,7 +1,12 @@
-"""GitHub (github.com and GitHub Enterprise Server), read-only (build-github
-source): token check, repo + default branch, branch exists, branches with paging, cases and
+"""GitHub (github.com and GitHub Enterprise Server) for build-github: token
+check, repo + default branch, branch exists, branches with paging, cases and
 build scripts from the git tree (contents-API fallback when the tree is
-truncated). No Actions, no write access needed.
+truncated) — all read-only. No Actions.
+
+The one write is write_tests() (capability `write_tests`, POST
+/repos/<o>/<r>/tests): a new branch with ONE commit made through the git data
+API (trees, commits, refs) and a pull request. Only that route needs a token
+that can write (Contents: write + Pull requests: write).
 
 forge_url is the REST API base: https://api.github.com for github.com, or
 https://<host>/api/v3 for GitHub Enterprise Server. normalize_url() turns
@@ -65,9 +70,10 @@ def web_base(forge_url):
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
-def api(base, token, method, path, params=None, timeout=20):
+def api(base, token, method, path, params=None, timeout=20, body=None):
     """Call the GitHub REST API. Returns (status, parsed JSON or None).
 
+    body: a JSON-serialisable request body (POST/PATCH), or None.
     Raises SourceError(forge_unreachable) when GitHub can't be reached. Never puts
     the token in a message.
     """
@@ -81,7 +87,11 @@ def api(base, token, method, path, params=None, timeout=20):
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(require_http(full), headers=headers, method=method)
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(require_http(full), data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - require_http: http(s) only
             status, raw = resp.status, resp.read()
@@ -287,3 +297,92 @@ def list_cases(cfg, repo, ref, devices=True):
         if found is not None:
             out["devices"] = found
     return out
+
+
+# ─── Recorded tests (capability write_tests) ───
+
+def _content_kind(cfg, repo, path, ref):
+    """"file", "dir" (a listing), or None (404) for a path on ref."""
+    status, payload = _call(cfg, "GET", f"/repos/{repo}/contents/{path}", params={"ref": ref})
+    if status == 404:
+        return None
+    if status != 200:
+        raise _refused(f"Reading {path} failed", status, payload)
+    if isinstance(payload, list):
+        return "dir"
+    return (payload or {}).get("type") or "file"
+
+
+def _write_call(cfg, what, method, path, body, ok=(200, 201)):
+    """A write request. 401/403/404 mean the token can't write the repo (a
+    token that can read but not write gets 404 or 403 from GitHub): 403
+    forbidden with GitHub's message."""
+    status, payload = _call(cfg, method, path, body=body)
+    if status in ok and isinstance(payload, dict):
+        return payload
+    if status in (401, 403, 404):
+        raise SourceError(f"{what}: the token can't write to this repo (GitHub answered "
+                          f"{_message(status, payload)})", "forbidden", 403, status)
+    raise _refused(what, status, payload)
+
+
+def write_tests(cfg, repo, req):
+    """POST /repos/<o>/<r>/tests on GitHub. `req` is the validated request
+    ({base, case, new_case, file, content, instruction, title, body, branch}).
+
+    Creates req["branch"] from base with ONE commit adding
+    mt-tests/<case>/<file> (plus mt-tests/<case>/INSTRUCTION.txt for a new
+    case) and opens a PR into base. Returns {"ok", "branch", "pr_url", "pr_number"}.
+
+    The case/file checks run against base's commit, so they and the commit see
+    the same tree: unknown base -> 404 unknown_branch, existing case without
+    INSTRUCTION.txt -> 404 unknown_case, new case whose folder exists -> 409
+    case_exists, file present -> 409 file_exists, token can't write -> 403
+    forbidden."""
+    base, case, branch, title = req["base"], req["case"], req["branch"], req["title"]
+    _repo_info(cfg, repo)
+    status, payload = _call(cfg, "GET", f"/repos/{repo}/branches/{_q(base)}")
+    if status == 404:
+        raise SourceError(f"Branch {base} not found in {repo}", "unknown_branch", 404, 404)
+    if status != 200 or not isinstance(payload, dict):
+        raise _refused(f"Reading branch {base} failed", status, payload)
+    commit = payload.get("commit") or {}
+    base_sha = commit.get("sha") or ""
+    base_tree = ((commit.get("commit") or {}).get("tree") or {}).get("sha") or ""
+    if not base_sha or not base_tree:
+        raise _refused(f"Reading branch {base} failed", status, payload)
+
+    case_dir = f"{CASES_DIR}/{case}"
+    path = f"{case_dir}/{req['file']}"
+    files = {path: req["content"]}
+    if req["new_case"]:
+        if _content_kind(cfg, repo, case_dir, base_sha) is not None:
+            raise SourceError(f"case {case} already exists on {base}", "case_exists", 409)
+        files[f"{case_dir}/INSTRUCTION.txt"] = req["instruction"]
+    else:
+        if _content_kind(cfg, repo, f"{case_dir}/INSTRUCTION.txt", base_sha) != "file":
+            raise SourceError(f"case {case} not found on {base} (no {case_dir}/INSTRUCTION.txt)",
+                              "unknown_case", 404)
+        if _content_kind(cfg, repo, path, base_sha) is not None:
+            raise SourceError(f"{path} already exists on {base}", "file_exists", 409)
+
+    tree = _write_call(cfg, "Creating the commit tree failed", "POST", f"/repos/{repo}/git/trees",
+                       {"base_tree": base_tree,
+                        "tree": [{"path": p, "mode": "100644", "type": "blob", "content": text}
+                                 for p, text in files.items()]})
+    new_commit = _write_call(cfg, "Creating the commit failed", "POST", f"/repos/{repo}/git/commits",
+                             {"message": title, "tree": tree.get("sha"), "parents": [base_sha]})
+    _write_call(cfg, f"Creating branch {branch} failed", "POST", f"/repos/{repo}/git/refs",
+                {"ref": f"refs/heads/{branch}", "sha": new_commit.get("sha")})
+    try:
+        pr = _write_call(cfg, "Opening the pull request failed", "POST", f"/repos/{repo}/pulls",
+                         {"title": title, "head": branch, "base": base, "body": req["body"]})
+    except SourceError:
+        # Leave no orphan branch behind; best effort.
+        try:
+            _call(cfg, "DELETE", f"/repos/{repo}/git/refs/heads/{branch}")
+        except SourceError:
+            pass
+        raise
+    return {"ok": True, "branch": branch, "pr_url": pr.get("html_url") or "",
+            "pr_number": pr.get("number")}

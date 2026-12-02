@@ -7,6 +7,14 @@ Enterprise Server): a GitHub-only copy of MonkeyTester-Plugin-Build-Local. It im
 its own host (Android and iOS on a Mac, Android only on Linux), then uploads the result to the
 viewer. See README.md (setup, configuration, API) and SECURITY.md (threat model).
 
+The one route that writes to GitHub is `POST /repos/<owner>/<repo>/tests` (optional capability
+`write_tests`, contract_version stays 1): it opens a PR that adds a test recorded on the viewer's
+Devices page (new `mt-record/...` branch, ONE commit via the git data API, never overwrites a file,
+never merges). Forge calls go through `sources/github.py` (`api()` + the config token); no local
+clone. Builds keep working with a read-only token; this route needs Contents + Pull requests write.
+Keep its request/response/error codes identical to MonkeyTester-Plugin-Build-Local and the viewer's
+`BUILD_PLUGIN_API.md`.
+
 ## Setup (do this first)
 README.md → **Install** is the single source for dependencies. The code is Python 3.10+,
 standard library only. With Nix, `nix run .` starts the plugin on :8095 and `nix run .#tests`
@@ -16,6 +24,8 @@ runs the tests.
 `nix run .#tests`, or `python3 -m unittest discover -s tests -v`. They use a fake GitHub and a fake
 viewer in-process, so no real forge or viewer is contacted. GitHub here is a product feature (the
 code host the plugin builds from), not where this repo is hosted.
+`tests/fake_github.py` also fakes the write endpoints (git trees/commits/refs, pulls); only a repo's
+`writers` may write, so the read-only-token path (403 `forbidden`) is covered.
 
 ## Hosting and review workflow
 This repo isn't tied to one code host: it can live on GitHub, Gitea/Forgejo, GitLab, Bitbucket or a

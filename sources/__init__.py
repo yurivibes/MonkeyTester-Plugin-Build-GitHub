@@ -1,7 +1,8 @@
-"""Read-only code host access for build-github (BUILD_PLUGIN_API.md).
+"""Code host access for build-github (BUILD_PLUGIN_API.md).
 
 One module per code host kind; this plugin has only `github`. It offers these
-functions, all READ-ONLY (the token only needs to read the repo):
+functions, all READ-ONLY (the token only needs to read the repo) except
+write_tests:
 
   KIND, LABEL, DEFAULT_URL
   normalize_url(url)                  -> the stored forge_url (raises SourceError)
@@ -16,6 +17,9 @@ functions, all READ-ONLY (the token only needs to read the repo):
   git_auth_config(cfg, repo)          -> [(git config key, value)] carrying the token,
                                          passed per command via GIT_CONFIG_* env,
                                          never written to .git/config or the URL
+  write_tests(cfg, repo, req)         -> POST /repos/<o>/<r>/tests (capability write_tests):
+                                         new branch + ONE commit + PR; the only write,
+                                         needs a token that can write
   CLONE_URL_OVERRIDE                  -> tests only: "file:///.../{owner}/{name}.git"
 
 `cfg` is the plugin's config dict ({"forge_url", "token", ...}).
