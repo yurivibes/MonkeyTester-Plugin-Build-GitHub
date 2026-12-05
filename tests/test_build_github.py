@@ -698,6 +698,30 @@ class DeviceLinesUnitTests(unittest.TestCase):
                                                lambda sha: b"DEVICE: x" if sha == "s1" else None))
 
 
+SETUP_TEXT = ("# run order and run-wide defaults\n"
+              "login\n"
+              "MODE: once\n"
+              "DEVICE: android, physical\n"
+              "onboarding\n"
+              "  device :  ios, virtual = iPhone 16  \n"
+              "FOO: bar\n"
+              "plain\n")
+SETUP_DEVICES_WANTED = ["android, physical", "ios, virtual = iPhone 16"]
+
+
+class SetupDeviceLinesUnitTests(unittest.TestCase):
+    def test_device_lines_anywhere_among_case_names_and_keys(self):
+        self.assertEqual(sources.setup_device_lines(SETUP_TEXT), SETUP_DEVICES_WANTED)
+        self.assertEqual(sources.setup_device_lines("login\nonboarding\n"), [])
+
+    def test_no_setup_file_is_empty_without_a_read(self):
+        self.assertEqual(sources.setup_devices(None, lambda sha: self.fail("no read expected")), [])
+
+    def test_unreadable_setup_is_none(self):
+        sources._device_cache.clear()
+        self.assertIsNone(sources.setup_devices("s1", lambda sha: None))
+
+
 class CaseDevicesApiTests(PluginCase):
     """devices on the cases route."""
 
@@ -742,6 +766,44 @@ class CaseDevicesApiTests(PluginCase):
         self.assertEqual(status, 200, body)
         self.assertEqual(body["devices"], DEVICES_WANTED)
         self.assertEqual(self.blob_calls(), [], "the contents answers already hold the files")
+
+    # ── setup_devices (DEVICE lines of mt-tests/SETUP.txt) ──
+
+    def add_setup_repo(self, name="ci-bot/Setup-App", truncated=False):
+        files = dict(DEVICE_CASE_FILES, **{"mt-tests/SETUP.txt": SETUP_TEXT})
+        self.gh.add_repo(name, default="master", branches={"master": files}, truncated=truncated)
+        return name
+
+    def test_no_setup_file_is_empty_list(self):
+        status, body = self.call("GET", f"/repos/{REPO}/cases?ref=master")
+        self.assertEqual(body["setup_devices"], [])
+
+    def test_setup_devices_and_case_devices_stay_unmerged(self):
+        repo = self.add_setup_repo()
+        status, body = self.call("GET", f"/repos/{repo}/cases?ref=master")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["setup_devices"], SETUP_DEVICES_WANTED)
+        self.assertEqual(body["devices"], DEVICES_WANTED)
+        self.assertEqual(len(self.blob_calls()), 4)
+        self.call("GET", f"/repos/{repo}/cases?ref=master")
+        self.assertEqual(len(self.blob_calls()), 4, "SETUP.txt served from the blob cache")
+
+    def test_unreadable_setup_leaves_both_out(self):
+        repo = self.add_setup_repo()
+        self.gh.fail_blob_texts = {SETUP_TEXT}
+        status, body = self.call("GET", f"/repos/{repo}/cases?ref=master")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["cases"], ["login", "onboarding", "plain", "twin"])
+        self.assertNotIn("devices", body)
+        self.assertNotIn("setup_devices", body)
+
+    def test_truncated_tree_reads_setup_through_contents(self):
+        repo = self.add_setup_repo("ci-bot/Trunc-Setup", truncated=True)
+        status, body = self.call("GET", f"/repos/{repo}/cases?ref=master")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["setup_devices"], SETUP_DEVICES_WANTED)
+        self.assertEqual(body["devices"], DEVICES_WANTED)
+        self.assertEqual(self.blob_calls(), [])
 
     def test_build_request_does_not_read_instruction_files(self):
         status, body = self.call("POST", "/builds", {"repo": REPO, "branch": "master", "platforms": ["android"],
