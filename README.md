@@ -28,6 +28,9 @@ log is tail-able (`GET /builds/<ref>/log?offset=` with `X-Log-Size` /
 
 - Default port: **8095**
 - Python 3.10+, standard library only. Runs on Linux and macOS.
+- `git` 2.31 or newer on `PATH` (the fetch passes credentials through
+  `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*` environment variables). The Nix flake
+  brings its own `git`.
 
 ## Requirements per host
 
@@ -52,12 +55,13 @@ nix run .#tests      # unit tests against the fake GitHub
 ```
 
 The flake builds from git-tracked files only, so `git add` new files before
-`nix run`.
+`nix run`. `nix develop` opens a shell with `python3` and `git`.
 
 To keep it running:
 
 - Linux: `packaging/systemd/monkeytester-build-github.service` (user unit; the
-  install steps are in the file's header; Android only).
+  install steps are in the file's header; Android only). It starts the plugin
+  with `nix run .` from `WorkingDirectory`, so point that at your checkout.
 - macOS: `packaging/launchd/com.blackjackfruit.monkeytester-build-github.plist`
   (LaunchAgent; replace `CHECKOUT_DIR` and `PYTHON`).
 
@@ -80,6 +84,7 @@ python3 -m unittest discover -s tests -v
 | `BUILD_PLUGIN_STATE_DIR` | `~/.config/monkeytester-build-github/` | `config.json` (code host + token + viewer URL, mode 0600), `builds.json`, `checkouts/`, `out/` (newest 50 builds keep their files) |
 | `BUILD_GITHUB_PLATFORMS` | auto-detect | e.g. `android` to force Android only |
 | `BUILD_GITHUB_TIMEOUT_ANDROID` / `BUILD_GITHUB_TIMEOUT_IOS` | `3600` | seconds a platform's build script may run |
+| `BUILD_PLUGIN_ACCESS_LOG` | unset | any non-empty value logs every HTTP request to stderr |
 
 The token is plaintext at rest in `config.json` (mode 0600): the plugin reads it
 without a person present, so encrypting it on the same disk would not add real
@@ -123,7 +128,7 @@ root of a clean checkout of the branch, with:
 | `MT_PLATFORM` | `android` or `ios` |
 | `MT_OUTPUT` | where the script must write the app: a `.apk` (Android) or a signed `.ipa` (iOS) |
 | `MT_BRANCH` | the branch being built |
-| `MT_CASES` | comma-separated case names |
+| `MT_CASES` | comma-separated case names (empty: every case) |
 | `MT_REQUEST_ID` | the viewer's build id |
 
 Exit status `0` with a non-empty file at `MT_OUTPUT` is a successful build;
@@ -141,13 +146,53 @@ except `GET /health` needs the pairing token when `PLUGIN_TOKEN` is set.
 | `GET /docs` | this README rendered as a self-contained HTML page (`text/html`, strict CSP, no scripts); 404 JSON if README.md is missing. The viewer shows it through `/plugins/docs/build-github` |
 | `GET` / `POST /config` | code host kind + URL + user and viewer URL (the token is never returned) / save them |
 | `GET /template?platform=` | example `.monkeytester/build-<platform>.sh` |
-| `GET /repos/<owner>/<repo>[?branch=]` | check a repo (and branch) |
-| `GET /repos/<owner>/<repo>/branches` | the repo's branches |
+| `GET /repos/<owner>/<repo>[?branch=]` | check a repo (and branch; default: the repo's default branch): `{repo, ok, reason, default_branch, branch, recipes}`, each recipe `true`/`false` (`null` when unknown) |
+| `GET /repos/<owner>/<repo>/branches` | the repo's branches: `{repo, default, branches}`, the default branch first |
 | `GET /repos/<owner>/<repo>/cases?ref=` | test cases on a ref, the build scripts present, and each case's `DEVICE` lines (`devices`, see below) |
 | `POST /repos/<owner>/<repo>/tests` | capability `write_tests`: open a PR adding a recorded test file (see below; needs a token that can write) |
-| `POST /builds` | queue a build; `GET /builds/<ref>` its status |
-| `GET /builds/<ref>/log?offset=` | the build log from `offset` |
+| `POST /builds` | queue a build (`201`, see below); `GET /builds/<ref>` its status |
+| `GET /builds/<ref>/log?offset=` | the build log from `offset` (`text/plain`, at most 1 MiB per call; `X-Log-Size` is the log's size, `X-Log-Complete: 1` once the build finished) |
 | `POST /builds/<ref>/cancel` | stop a queued or running build |
+
+Errors are JSON `{"error": "...", "code": "..."}` (plus `forge_status`, GitHub's
+HTTP status, when GitHub answered with an error). Codes: `bad_request` 400,
+`forge_refused` 400 (502 when GitHub answered 5xx), `unauthorized` 401,
+`forbidden` 403, `not_found` / `unknown_branch` / `unknown_case` 404,
+`not_configured` / `case_exists` / `file_exists` 409, `too_large` 413,
+`internal` 500, `forge_unreachable` 502. A chunked request body answers 411.
+
+### Builds: `POST /builds`
+
+```json
+{"repo": "owner/App", "branch": "master", "platforms": ["android", "ios"],
+ "cases": ["login"], "request_id": "42"}
+```
+
+`platforms` is a non-empty list of `android` / `ios` that this host can build;
+`cases` is optional. The plugin refuses (`400`) a platform whose build script
+is missing on the branch, and answers `409 not_configured` until a code host
+token and a viewer URL are saved. On success: `201 {"build_ref": "br_<16 hex>",
+"url": ""}`.
+
+`GET /builds/<ref>` answers `{state, conclusion, url, jobs, error}`: `state` is
+`queued`, `in_progress` or `completed`; `conclusion` is `success`, `failure` or
+`cancelled` once completed; `jobs` lists `Android` / `iOS` (the requested ones)
+and `Upload`, each with `status` and `conclusion`.
+
+Each build:
+
+1. fetches the branch shallowly (`git fetch --depth 1`, then a forced checkout
+   and `git clean -ffdx`; submodules with `--recursive --depth 1`) into
+   `checkouts/github/<owner>/<repo>` under the state dir,
+2. runs each requested platform's script (see below) in its own process
+   group, under the platform timeout,
+3. downloads the viewer's `GET /ci/submit.py` and runs it with `--no-wait`,
+   uploading the built apps and, for a platform that failed, its error and
+   log.
+
+A build that was queued or running when the plugin stopped is marked
+`failure` ("interrupted") at the next start. `builds.json` keeps the newest
+500 builds.
 
 ### Cases and their DEVICE lines
 

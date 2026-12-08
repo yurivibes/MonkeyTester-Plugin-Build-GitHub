@@ -11,9 +11,10 @@ port, bind and auth, and the hardening tiers) lives in the MonkeyTester repo's
 
 ## Threat model
 
-- **Where:** a home LAN (192.168.125.0/24), one user. The plugin runs on the Mac
-  (192.168.125.71, LaunchAgent) or a Linux host (systemd user unit, Android only).
-  The MonkeyTester viewer on the Linux host (192.168.125.70) calls it over the LAN.
+- **Where:** a home LAN, one user. The plugin runs on the Mac (for example
+  192.168.1.20, LaunchAgent) or a Linux host (systemd user unit, Android only).
+  The MonkeyTester viewer on the Linux host (for example 192.168.1.10) calls it
+  over the LAN. These addresses are examples; use your own.
 - **Who we defend against:** other devices on the LAN (guests, a compromised IoT
   device, a browser page making requests to LAN addresses) that can reach port 8095.
 - **Not in scope:** an attacker who already has a shell as the plugin's user, or who
@@ -28,7 +29,7 @@ port, bind and auth, and the hardening tiers) lives in the MonkeyTester repo's
 |---|---|
 | Access | `PLUGIN_TOKEN` pairing token on every request except `GET /health`, as `X-Plugin-Token` or `Authorization: Bearer`; compared with `hmac.compare_digest`. |
 | Bind | `PLUGIN_HOST` defaults to `0.0.0.0` (the viewer reaches the Mac over the LAN). **On any non-loopback bind the token is mandatory**: without `PLUGIN_TOKEN` the plugin exits with status 2 and says how to set it. On `127.0.0.1` / `::1` / `localhost` the token is optional. |
-| `/health` | Unauthenticated, never contains a secret. Without the token it only answers the contract, plugin name/version, code host kind, platforms, recipes and capabilities (`auth_required: true`); the code host URL/user, viewer URL and queue need the token. It may add `"docs": "/docs"` (README.md is readable); `GET /docs` itself needs the token and is served as HTML under `default-src 'none'` with no scripts, raw HTML in the README escaped. |
+| `/health` | Unauthenticated, never contains a secret. Without the token it only answers the contract, plugin name/version, code host kind and label, platforms, recipes, capabilities and `error` (`auth_required: true`); the code host URL/user, viewer URL and queue need the token. It may add `"docs": "/docs"` (README.md is readable); `GET /docs` itself needs the token and is served as HTML under `default-src 'none'` with no scripts, raw HTML in the README escaped. |
 | Code host token | Stored in `config.json` (mode 0600, dir 0700); `GET /config` returns only `{configured, last4, saved_at}`. Given to git per command via `GIT_CONFIG_*` environment — never in argv, the remote URL, `.git/config` or a log. |
 | Subprocesses | argv lists only, never `shell=True`. Repo `owner/name`, branch/ref, case names, request ids and build refs are validated against allowlist regexes (no leading `-`, no `..`, no control chars). git commands put `--` before positional values; request/log values passed to `submit.py` use `--flag=value` so they can never become another option. |
 | git transports | `GIT_ALLOW_PROTOCOL=http:https:ssh` and `protocol.allow=never` (plus per-protocol allows) for the fetch **and submodules**: no `ext::` (runs a command), no `file://`/local paths. The clone URL's scheme is checked before any git command runs. |
