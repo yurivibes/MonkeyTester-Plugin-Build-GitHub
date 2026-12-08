@@ -34,8 +34,9 @@ Environment:
   BUILD_GITHUB_PLATFORMS    override the detected platforms, e.g. "android"
   BUILD_GITHUB_TIMEOUT_ANDROID / BUILD_GITHUB_TIMEOUT_IOS
                            seconds per platform build (default 3600)
+  BUILD_PLUGIN_ACCESS_LOG  any non-empty value logs every HTTP request
 
-Standard library only, Python 3.9+, Linux and macOS.
+Standard library only, Python 3.10+, Linux and macOS. Needs git >= 2.31.
 """
 from __future__ import annotations
 
