@@ -26,7 +26,8 @@ import urllib.parse
 import urllib.request
 
 from sources import (CASE_RE, CASES_DIR, PLATFORMS, RECIPES, SourceError, case_devices, cases_from_tree,
-                     decode_base64_content, instruction_blobs, override_url, recipes_from_tree, require_http)
+                     decode_base64_content, forge_urlopen, instruction_blobs, override_url, recipes_from_tree,
+                     require_http)
 
 KIND = "github"
 LABEL = "GitHub"
@@ -93,7 +94,7 @@ def api(base, token, method, path, params=None, timeout=20, body=None):
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(require_http(full), data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - require_http: http(s) only
+        with forge_urlopen(req, timeout) as resp:  # nosec B310 - require_http: http(s) only
             status, raw = resp.status, resp.read()
     except urllib.error.HTTPError as e:
         with e:
