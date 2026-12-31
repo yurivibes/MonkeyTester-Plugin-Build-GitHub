@@ -103,7 +103,7 @@ class PluginCase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.dir = Path(tmp.name)
+        self.dir = Path(os.path.realpath(tmp.name))   # out_dir() is realpath-resolved
         self.state_dir = self.dir / "state"
         self.record = self.dir / "viewer_records.jsonl"
         self.viewer = helpers.FakeViewer(self.record)
@@ -856,6 +856,18 @@ class BuildTests(FixtureCase):
         self.assertEqual(self.job(ref, "Android")["conclusion"], "success")
         self.assertEqual(len(self.records()), 1)
 
+    def test_checkout_without_origin_recovers(self):
+        # A first fetch stopped right after `git init` leaves a checkout with
+        # no origin remote; the next build must add it, not fail forever.
+        checkout = self.checkout("github")
+        checkout.mkdir(parents=True)
+        helpers.git(checkout, "init", "-q")
+        ref = self.start_build(branch="master", platforms=["android"], request_id="build_noorigin0000")
+        body = self.wait_state(ref)
+        self.assertEqual((body["state"], body["conclusion"]), ("completed", "success"), body.get("error"))
+        log, _ = self.build_log(ref)
+        self.assertIn(b"$ git remote add -- origin", log)
+
     def test_fetch_failure_nothing_uploaded(self):
         import shutil
         shutil.rmtree(self.fixtures / GHOST)
@@ -1275,8 +1287,10 @@ class PathAndGitUnitTests(unittest.TestCase):
             build_plugin.check_viewer("file:///etc")
 
     def test_no_shell_true_anywhere(self):
-        for f in ("build_plugin.py", "runner.py", "sources/github.py"):
-            self.assertNotIn("shell=True", (ROOT / f).read_text(), f)
+        files = sorted(ROOT.glob("*.py")) + sorted((ROOT / "sources").glob("*.py"))
+        self.assertIn(ROOT / "runner.py", files)
+        for f in files:
+            self.assertNotIn("shell=True", f.read_text(), f.name)
 
 
 REC_REPO = "ci-bot/Rec-App"
@@ -1504,3 +1518,100 @@ class BuildHardeningTests(FixtureCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _RecordingServer:
+    """127.0.0.1 server for redirect tests: `routes` maps a path to
+    (status, headers, body); every request's method, path and Authorization
+    header are recorded."""
+
+    def __init__(self, routes=None):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        self.routes = routes or {}
+        self.seen = []
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _any(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                outer.seen.append((self.command, self.path, self.headers.get("Authorization")))
+                status, headers, body = outer.routes.get(urllib.parse.urlsplit(self.path).path,
+                                                         (200, {}, {"login": "redirected-bot"}))
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                for k, v in headers.items():
+                    self.send_header(k, v)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = do_PATCH = do_DELETE = _any
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class ForgeRedirectTests(unittest.TestCase):
+    """Code host API calls never hand the token to another host on a redirect,
+    and never replay a redirected write as a GET (sources.forge_urlopen)."""
+
+    SECRET = "tok-redirect-secret-1234"
+
+    def setUp(self):
+        self.other = _RecordingServer()
+        self.addCleanup(self.other.stop)
+        self.forge = _RecordingServer()
+        self.addCleanup(self.forge.stop)
+
+    def redirect(self, path, target, code=302):
+        self.forge.routes[path] = (code, {"Location": target}, {})
+
+    def check_cross_host_get(self, api, base, path, full_path):
+        self.redirect(full_path, f"{self.other.url}/landing")
+        status, payload = api(base, self.SECRET, "GET", path)
+        self.assertEqual((status, payload), (200, {"login": "redirected-bot"}))
+        self.assertEqual(self.other.seen, [("GET", "/landing", None)])
+
+    def check_same_host_get(self, api, base, path, full_path, scheme):
+        self.redirect(full_path, f"{self.forge.url}/moved")
+        status, _ = api(base, self.SECRET, "GET", path)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.forge.seen[-1], ("GET", "/moved", f"{scheme} {self.SECRET}"))
+
+    def check_post_not_replayed(self, api, base, path, full_path):
+        self.redirect(full_path, f"{self.other.url}/landing")
+        status, _ = api(base, self.SECRET, "POST", path, body={"ref": "refs/heads/x"})
+        self.assertEqual(status, 302)
+        self.assertEqual(self.other.seen, [])
+
+    def test_unit_same_origin(self):
+        self.assertTrue(sources.same_origin("http://h:1/a", "http://H:1/b"))
+        self.assertTrue(sources.same_origin("https://h/a", "https://h:443/b"))
+        self.assertTrue(sources.same_origin("http://h/a", "https://h/b"))
+        self.assertFalse(sources.same_origin("https://h/a", "http://h/b"))
+        self.assertFalse(sources.same_origin("http://h:1/a", "http://h:2/a"))
+        self.assertFalse(sources.same_origin("https://h/a", "https://evil/a"))
+
+    def test_github_cross_host_redirect_drops_the_token(self):
+        self.check_cross_host_get(github_src.api, self.forge.url, "/user", "/user")
+
+    def test_github_same_host_redirect_keeps_the_token(self):
+        self.check_same_host_get(github_src.api, self.forge.url, "/repos/o/old", "/repos/o/old", "Bearer")
+
+    def test_github_redirected_write_is_not_replayed_as_a_get(self):
+        self.check_post_not_replayed(github_src.api, self.forge.url, "/repos/o/r/git/refs", "/repos/o/r/git/refs")
