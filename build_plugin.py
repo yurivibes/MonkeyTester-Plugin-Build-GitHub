@@ -50,9 +50,6 @@ import subprocess
 import sys
 import threading
 import traceback
-import urllib.error
-import urllib.parse
-import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
@@ -66,6 +63,8 @@ import runner as runner_mod  # noqa: E402
 from docs_page import docs_html  # noqa: E402
 import sources  # noqa: E402
 from sources import PLATFORMS, RECIPES, SourceError  # noqa: E402
+from config_store import (ConfigStore, VIEWER_SERVICE, check_viewer,  # noqa: E402,F401 - re-exported
+                          normalize_viewer_url, public_config)
 from validation import (  # noqa: E402,F401 - re-exported
                         BRANCH_RE, CASE_RE, MAX_PR_BODY, MAX_PR_TITLE, MAX_TEST_CONTENT, REPO_PART_RE,
                         REQUEST_ID_RE, TEST_CASE_RE, TEST_FILE_RE, check_repo_name, check_branch, _utf8_text,
@@ -75,7 +74,6 @@ DEFAULT_PORT = 8095
 MAX_BODY = 1024 * 1024
 REQUEST_TIMEOUT = 60              # seconds a client may take per socket read
 LOOPBACK_NAMES = ("localhost", "localhost.", "ip6-localhost")
-VIEWER_SERVICE = "monkeytester"   # the viewer's GET /health "service"
 TEMPLATES = Path(__file__).resolve().parent / "templates"
 README_PATH = Path(__file__).resolve().parent / "README.md"   # GET /docs, read per request
 DOCS_CSP = ("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; "
@@ -141,67 +139,6 @@ def detect_platforms(env=None, system=None, home=None, run=subprocess.run):
         except (OSError, subprocess.SubprocessError):
             pass
     return [p for p in PLATFORMS if p in found]
-
-
-# ─── Config ───
-
-class ConfigStore:
-    """config.json: {forge_kind, forge_url, token, user, saved_at, viewer_url}."""
-
-    FIELDS = ("forge_kind", "forge_url", "token", "user", "saved_at", "viewer_url")
-
-    def __init__(self, path):
-        self.path = Path(path)
-        self.lock = threading.RLock()
-
-    def load(self):
-        cfg = {f: "" for f in self.FIELDS}
-        cfg["forge_kind"] = DEFAULT_KIND
-        stored = runner_mod.read_json(self.path, {})
-        cfg.update({k: v for k, v in stored.items() if k in cfg and isinstance(v, str)})
-        if cfg["forge_kind"] not in sources.KINDS:
-            cfg["forge_kind"] = DEFAULT_KIND
-        return cfg
-
-    def save(self, cfg):
-        with self.lock:
-            runner_mod.write_private_json(self.path, {f: cfg.get(f) or "" for f in self.FIELDS})
-
-
-def public_config(cfg):
-    token = cfg.get("token") or ""
-    return {
-        "forge_kind": cfg.get("forge_kind") or DEFAULT_KIND,
-        "forge_url": cfg.get("forge_url") or "",
-        "token": {"configured": bool(token), "last4": token[-4:] if len(token) >= 8 else "",
-                  "saved_at": (cfg.get("saved_at") or "") if token else ""},
-        "user": cfg.get("user") or "",
-        "viewer_url": cfg.get("viewer_url") or "",
-    }
-
-
-def normalize_viewer_url(url):
-    url = url.strip().rstrip("/")
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise PluginError("viewer_url must look like http://host:8089")
-    return url
-
-
-def check_viewer(url, timeout=10):
-    """Raise PluginError unless url answers GET /health as a MonkeyTester viewer."""
-    try:
-        sources.require_http(url)
-    except SourceError as e:
-        raise PluginError(f"viewer_url: {e}") from None
-    try:
-        with urllib.request.urlopen(f"{url}/health", timeout=timeout) as resp:  # nosec B310 - http(s) checked above
-            payload = json.loads(resp.read().decode() or "null")
-    except (urllib.error.URLError, OSError, ValueError, UnicodeDecodeError) as e:
-        raise PluginError(f"viewer_url {url} did not answer GET /health: "
-                          f"{getattr(e, 'reason', e.__class__.__name__)}") from None
-    if not isinstance(payload, dict) or payload.get("service") != VIEWER_SERVICE:
-        raise PluginError(f"viewer_url {url} is not a MonkeyTester viewer (GET /health)")
 
 
 # ─── Request handling ───
