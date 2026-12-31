@@ -3,7 +3,7 @@
 `build-github` is a MonkeyTester build plugin: a small HTTP service that builds the branch of a
 GitHub-hosted app repo on its own host and hands the built apps to the viewer. It has three
 parts: an HTTP front (`build_plugin.py`), a one-at-a-time build queue (`runner.py`) and a code
-host module (`sources/github.py`). It uses only the Python standard library and shells out to
+host module (`sources/github.py`); the first two use small helper modules (see Components). It uses only the Python standard library and shells out to
 `git` and `bash`. For setup, configuration and the full route list, see [README.md](README.md).
 For the threat model, see [SECURITY.md](SECURITY.md). The contract it implements is
 `BUILD_PLUGIN_API.md` in the MonkeyTester repo (`monkeytester-build-plugin`, version 1); that file
@@ -40,19 +40,30 @@ is not in this repo.
 │   token check, JSON      │   cancel   │  FIFO queue, 1 worker │ clone │  SourceError,     │
 │   errors, body limits)   │   get/log  │  fetch → build → send │ url + │  tree/DEVICE      │
 │ Plugin (health, config,  │            │  builds.json, out/    │ auth  │  parsing, caches  │
-│   start_build, tests)    │───────────►│                       │◄──────│ github.py         │
-│ ConfigStore config.json  │  GitHub    └───────────────────────┘       │  REST API calls,  │
-└──────────┬───────────────┘  calls (source_call)                       │  write_tests      │
-           │ GET /docs                                                  └───────────────────┘
+│   start_build, tests)    │───────────►│ build_steps.py        │◄──────│ github.py         │
+│ plugin_core.py           │  GitHub    │ process_group.py      │       │  REST API calls,  │
+│ validation.py            │  calls     │ build_env.py          │       │  write_tests      │
+│ config_store.py          │ (source_   │ state_files.py        │       └───────────────────┘
+│ host.py                  │  call)     └───────────────────────┘
+└──────────┬───────────────┘
+           │ GET /docs
            ▼
      docs_page.py (README.md → HTML)        templates/build-<platform>.sh (served by GET /template)
 ```
 
 | Path | Responsibility |
 |---|---|
-| `build_plugin.py` | Entry point (`main`). `Handler` routes requests and checks the pairing token. `Plugin` builds the `/health` body, saves config, validates `POST /builds` and `POST .../tests`. `ConfigStore` reads and writes `config.json`. `detect_platforms` finds Android and iOS. `bind_error` refuses a non-loopback bind without a token |
-| `runner.py` | `Runner`: queue, worker thread, `builds.json`, per-build `out/<ref>/` files. Fetches the branch with git, runs the build scripts in their own process group, uploads through `submit.py`. Also timeouts, cancel, log tailing, pruning |
-| `sources/__init__.py` | `SourceError` (becomes `{"error","code"}`), parsing of git tree listings into cases and recipes, `DEVICE` header parsing, a cache of devices keyed by blob sha, URL scheme checks, `get(kind)` |
+| `build_plugin.py` | Entry point (`main`). `Handler` routes requests and checks the pairing token. `Plugin` builds the `/health` body, saves config, validates `POST /builds` and `POST .../tests`. Serves `GET /docs` and `/template`; starts and stops the server. Re-exports every name of the four helper modules below |
+| `plugin_core.py` | Plugin identity (`PLUGIN_NAME`, contract, capabilities, `DEFAULT_KIND`), `PluginError` + `STATUS_FOR_CODE`, `log`, `source_call` |
+| `validation.py` | Allowlist regexes and checks for repo, branch, case, request id; `parse_write_tests` (the `POST .../tests` body) and the `mt-record/...` branch name |
+| `config_store.py` | `ConfigStore` reads and writes `config.json` (0600); `public_config` (never the token); `check_viewer` |
+| `host.py` | `detect_platforms` finds Android and iOS. `bind_error` refuses a non-loopback bind without a token |
+| `runner.py` | `Runner`: queue, worker thread, `builds.json`, per-build `out/<ref>/` files, the build sequence, cancel, log tailing, pruning. Re-exports the names of the four modules below |
+| `build_steps.py` | `BuildStepsMixin`: fetches the branch with git, uploads through `submit.py` |
+| `process_group.py` | `ProcessGroupMixin`: runs each step in its own process group, copies output to the logs, ends the group on timeout, cancel or stop; `Cancelled`, `Stopping` |
+| `build_env.py` | `child_env` / `git_env` (secrets stripped, git transports restricted), per-platform timeout, build error summary |
+| `state_files.py` | `write_private_json` (atomic, 0600), `read_json`, `contained` (path containment) |
+| `sources/__init__.py` | `SourceError` (becomes `{"error","code"}`), parsing of git tree listings into cases and recipes, `DEVICE` header parsing, a cache of devices keyed by blob sha, URL scheme checks, `forge_urlopen` (redirects never carry the token to another host), `get(kind)` |
 | `sources/github.py` | All GitHub calls: `normalize_url`, `check_token`, `check_repo`, `list_branches`, `list_cases`, `clone_url`, `git_auth_config`, `write_tests` |
 | `docs_page.py` | Renders `README.md` as a self-contained HTML page for `GET /docs` (no scripts) |
 | `templates/` | Example `build-android.sh` and `build-ios.sh` that users commit to their app repo |
@@ -176,11 +187,11 @@ Everything lives in the state dir (`BUILD_PLUGIN_STATE_DIR`, default `~/.config/
   `BUILD_PLUGIN_API.md` (AGENTS.md).
 - **Add a GitHub call:** put it in `sources/github.py` using `_call` / `api`; raise `SourceError`. Do not call GitHub from
   `build_plugin.py` or `runner.py`.
-- **Add a platform:** `PLATFORMS`, `RECIPES` (`sources/__init__.py`), `APP_NAMES`/`JOB_NAMES` and the timeout in
-  `runner.py`, `detect_platforms`, and a template in `templates/`. Not attempted; the viewer contract also lists platforms.
+- **Add a platform:** `PLATFORMS`, `RECIPES` (`sources/__init__.py`), `APP_NAMES`/`JOB_NAMES` in
+  `runner.py`, the timeout in `build_env.py`, `detect_platforms` (`host.py`), and a template in `templates/`. Not attempted; the viewer contract also lists platforms.
 - **Add a config key or env var:** `Plugin.save_config`, `public_config` (never return the token), and the docs.
 - **Do not break:** the token never in argv, URL, logs or `.git/config`; `PLUGIN_TOKEN` and `GIT_CONFIG_*` stripped from
-  child environments (`child_env`); path containment (`contained`); allowlist regexes on every value that reaches git
+  child environments (`child_env`); `forge_urlopen` dropping the token on cross-host redirects; path containment (`contained`); allowlist regexes on every value that reaches git
   or `submit.py`; `--flag=value` for request-derived values; `/health` carrying no secret.
 - **Do not** make any route other than `POST .../tests` write to GitHub, and never let it overwrite or move an
   existing branch or file.
